@@ -13,9 +13,10 @@ RUN apt-get update -y && \
         git \
         bash \
         nano \
-        python3.11 \
-        python3.11-dev \
+        python3 \
+        python3-dev \
         python3-pip \
+        python3-venv \
         build-essential \
         libssl-dev \
         ca-certificates \
@@ -31,4 +32,7 @@ ENV PATH="/root/.local/bin:$PATH"
 COPY . .
 RUN chmod +x /workspace/entrypoint.sh
 
+# Sovrascrive l'ENTRYPOINT ereditato dall'immagine base (che di suo sarebbe
+# ["/app/llama-server"]): qui l'entrypoint fa partire llama-server in
+# background E POI l'agente, nello stesso container.
 ENTRYPOINT ["bash", "/workspace/entrypoint.sh"]
