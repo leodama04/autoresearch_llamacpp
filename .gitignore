@@ -1,0 +1,39 @@
+# --- Log Slurm e llama.cpp/agente ---
+*.out                     # output sbatch (autoresearch_<jobid>.log rientra sotto *.log)
+*.log                      # run.log di ogni esperimento, llamacpp-server.log, ollama.log ecc.
+slurm-*.out
+
+# --- Risultati dell'esperimento ---
+# program.md dice esplicitamente: "do not commit the results.tsv file,
+# leave it untracked by git" -- e' lo stato mutabile del loop, non codice.
+results.tsv
+
+# --- Ambiente Python / uv ---
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.python-version.local
+
+# --- Checkpoint / output del training (se train.py ne scrive) ---
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+wandb/
+
+# --- Modelli/gguf finiti per errore nel repo invece che in /models ---
+*.gguf
+
+# --- Notebook di analisi ---
+.ipynb_checkpoints/
+progress.png               # rigenerato dall'analisi, non serve versionarlo
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# --- Segreti / env locali ---
+.env
