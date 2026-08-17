@@ -11,7 +11,6 @@ Experimentation without pausing to ask anything.
 1. **Pick a run tag**: use today's date (e.g. `mar5`). Run `git branch --list 'autoresearch/*'` and if `autoresearch/<tag>` already exists, append `-2`, `-3`, etc. until you find a tag that doesn't exist yet.
 2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
 3. **Read the in-scope files**: The repo is small. Read these files for full context:
-   - `README.md` — repository context.
    - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Do not modify.
    - `train.py` — the file you modify. Model architecture, optimizer, training loop.
 4. **Verify data exists**: Check that `~/.cache/test_llamacpp/` contains data shards and a tokenizer. If not, run `uv run prepare.py` yourself and wait for it to finish before continuing — do not ask a human to do it.
