@@ -2,6 +2,7 @@
 *.out                     # output sbatch (autoresearch_<jobid>.log rientra sotto *.log)
 *.log                      # run.log di ogni esperimento, llamacpp-server.log, ollama.log ecc.
 slurm-*.out
+llamacpp-server.log
 
 # --- Risultati dell'esperimento ---
 # program.md dice esplicitamente: "do not commit the results.tsv file,
