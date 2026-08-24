@@ -266,7 +266,7 @@ def run_agent():
             messages.append(
                 {
                     "role": "user",
-                    "content": "Do not explain code. Use your tools to take action. What is the next tool call you need to make?",
+                    "content": "Good — now translate that into the next tool call.",
                 }
             )
             continue
