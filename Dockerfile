@@ -1,6 +1,7 @@
 FROM ghcr.io/ggml-org/llama.cpp:server-cuda
 LABEL maintainer="UniboNLP"
 ENV DEBIAN_FRONTEND=noninteractive
+ENV LD_LIBRARY_PATH="/app"
 
 # NB: NON tocchiamo /app: e' dove l'immagine base tiene il binario
 # llama-server e le sue librerie. Il progetto lo mettiamo in /workspace.
