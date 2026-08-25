@@ -11,6 +11,7 @@ Experimentation without pausing to ask anything.
 1. **Pick a run tag**: use today's date (e.g. `mar5`). Run `git branch --list 'autoresearch/*'` and if `autoresearch/<tag>` already exists, append `-2`, `-3`, etc. until you find a tag that doesn't exist yet.
 2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
 3. **Read the in-scope files**: The repo is small. Read these files for full context:
+   - `README.md` — repository context.
    - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Do not modify.
    - `train.py` — the file you modify. Model architecture, optimizer, training loop.
 4. **Verify data exists**: Check that `~/.cache/test_llamacpp/` contains data shards and a tokenizer. If not, run `uv run prepare.py` yourself and wait for it to finish before continuing — do not ask a human to do it.
@@ -35,6 +36,14 @@ Each experiment runs on a single GPU. The training script runs for a **fixed tim
 
 **Simplicity criterion**: All else being equal, simpler is better. A small improvement that adds ugly complexity is not worth it. Conversely, removing something and getting equal or better results is a great outcome — that's a simplification win. When evaluating whether to keep a change, weigh the complexity cost against the improvement magnitude. A 0.001 val_bpb improvement that adds 20 lines of hacky code? Probably not worth it. A 0.001 val_bpb improvement from deleting code? Definitely keep. An improvement of ~0 but much simpler code? Keep.
 
+Renaming a class or function without changing its logic does not count as a
+simplification — especially if the new name is inaccurate or already used
+by a library (e.g. `torch.optim.AdamW`). Avoid this unless the original
+name was genuinely incorrect. A rename with no behavior change adds zero
+val_bpb improvement while making the code harder to reason about (both for
+you in a later iteration and for anyone reading the code afterward), so it
+fails the simplicity criterion rather than satisfying it.
+
 **The first run**: Your very first run should always be to establish the baseline, so you will run the training script as is.
 
 ## Output format
@@ -54,13 +63,26 @@ num_params_M:     50.3
 depth:            8
 ```
 
-Note that the script is configured to always stop after 5 minutes, so depending on the computing platform of this computer the numbers might look different. You can extract the key metric from the log file:
+The numbers above are only a FORMAT EXAMPLE. They are not a real measurement
+and must never be copied into results.tsv or treated as a baseline. Note
+that the script is configured to always stop after 5 minutes, so depending
+on the computing platform of this computer the numbers might look
+different. You can extract the key metric from the log file:
 
 ```
 grep "^val_bpb:" run.log
 ```
 
 ## Logging results
+
+**HARD RULE — never fabricate a result.** Only write a value to `results.tsv`
+if you have just read it verbatim from a `grep "^val_bpb:" run.log` (or
+equivalent) output produced by *this* run. If you have not seen a real
+`[RESULT]`/command output with an actual number in it, the experiment is
+NOT done — do not invent, estimate, or copy a number from this document's
+examples. If you're unsure whether a number you're about to log is real or
+something you inferred, treat it as not real and go re-check `run.log`
+instead of logging it.
 
 When an experiment is done, log it to `results.tsv` (tab-separated, NOT comma-separated — commas break in descriptions).
 
@@ -92,13 +114,16 @@ The experiment runs on a dedicated branch (e.g. `autoresearch/mar5` or `autorese
 
 LOOP FOREVER:
 
-1. Look at the git state: the current branch/commit we're on
+1. Look at the git state: the current branch/commit we're on. If you have
+   just run `git reset` or `git checkout`, re-read `train.py` before
+   proposing any `edit_file` — its content may no longer match what you
+   remember, and a stale `old_str` will simply fail with "string not found".
 2. Tune `train.py` with an experimental idea by directly hacking the code.
 3. git commit
 4. Run the experiment: `uv run train.py > run.log 2>&1` (redirect everything — do NOT use tee or let output flood your context)
 5. Read out the results: `grep "^val_bpb:\|^peak_vram_mb:" run.log`
-6. If the grep output is empty, the run crashed. Run `tail -n 50 run.log` to read the Python stack trace and attempt a fix. If you can't get things to work after more than a few attempts, give up.
-7. Record the results in the tsv (NOTE: do not commit the results.tsv file, leave it untracked by git)
+6. If the grep output is empty, the run crashed **or is still writing to the log**. Run `tail -n 50 run.log` to check its current state. If it shows a Python stack trace, attempt a fix. If the log looks like training is still in progress, wait and check again rather than concluding it crashed. If you can't get things to work after more than a few attempts, give up on this idea, log it as `crash`, and move on.
+7. Record the results in the tsv (NOTE: do not commit the results.tsv file, leave it untracked by git). Only ever log a val_bpb you have actually read from this run's output — see the HARD RULE above.
 8. If val_bpb improved (lower), you "advance" the branch, keeping the git commit
 9. If val_bpb is equal or worse, you git reset back to where you started
 
@@ -108,7 +133,14 @@ The idea is that you are a completely autonomous researcher trying things out. I
 
 **Crashes**: If a run crashes (OOM, or a bug, or etc.), use your judgment: If it's something dumb and easy to fix (e.g. a typo, a missing import), fix it and re-run. If the idea itself is fundamentally broken, just skip it, log "crash" as the status in the tsv, and move on.
 
+**Loop detection — if you notice you are repeating yourself, STOP and change approach.** Before proposing a plan or a tool call, briefly check: is this substantially the same command, edit, or plan I already tried in the last few steps, with the same result? If yes, do not repeat it a third time. Instead:
+- If a tool call keeps failing the same way (e.g. `edit_file` keeps returning "string not found"), stop guessing variations of `old_str` — run `read_file` (or `grep -n` for just the relevant section) to see the file's *actual current* content first, then make exactly one `edit_file` call based on what you just read.
+- If a command's result is empty or unclear two times in a row, don't just re-issue the identical command a third time — investigate instead (check if a process is still running, check `run.log` directly, check `git status`).
+- If you find yourself writing a "plan" that reads almost word-for-word like a plan from a few turns ago, that is itself the signal to stop planning and take a concrete, different diagnostic action.
+
 **NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
+
+Note that "never stop" means never stop *experimenting* — it does not mean never re-verify state. Re-reading a file, re-checking `git status`, or re-checking whether a process finished are diagnostic actions, not "stopping", and are expected whenever you are unsure of the current state.
 
 As an example use case, a user might leave you running while they sleep. If each experiment takes you ~5 minutes then you can run approx 12/hour, for a total of about 100 over the duration of the average human sleep. The user then wakes up to experimental results, all completed by you while they slept!
 
@@ -123,8 +155,8 @@ Always use absolute paths starting with /workspace/ or relative paths.
 
 - `read_file(path)` — read the contents of a file.
 - `write_file(path, content)` — create a **new** file. Never use on existing files.
-- `edit_file(path, old_str, new_str)` — modify an existing file by replacing an exact unique string. Always use this to edit `train.py`.
-- `run_command(command)` — run any shell command.
+- `edit_file(path, old_str, new_str)` — modify an existing file by replacing an exact unique string. Always use this to edit `train.py`. Keep `old_str` short and targeted (a line or a few lines) — never pass an entire file's contents as `old_str`, both because it is unlikely to match exactly and because very long arguments are more likely to be corrupted in transit.
+- `run_command(command)` — run any shell command. Long-running commands (e.g. training) run synchronously and return only once finished, or once they time out — you will not get a result back until the command actually completes or fails, so don't re-issue the same long command while a previous one may still be running.
 - `run_file(path)` — accepts ONLY `path`. No other arguments ever.
 
 WRONG: run_file(path="x.py", command="...")
