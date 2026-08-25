@@ -30,7 +30,7 @@ RUN apt-get update -y && \
 RUN curl -LsSf https://astral.sh/uv/install.sh | bash
 ENV PATH="/root/.local/bin:$PATH"
 
-COPY . .
+COPY entrypoint.sh main.py prepare.py train.py program.md pyproject.toml uv.lock ./
 RUN chmod +x /workspace/entrypoint.sh
 
 # Sovrascrive l'ENTRYPOINT ereditato dall'immagine base (che di suo sarebbe
