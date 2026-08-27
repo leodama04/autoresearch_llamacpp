@@ -15,19 +15,36 @@ LLAMACPP_API_KEY = os.environ.get("LLAMA_API_KEY", "local-llamacpp-key")
 LLAMACPP_URL = f"http://{LLAMACPP_HOST}:{LLAMACPP_PORT}/v1/chat/completions"
 MODEL_NAME = os.environ.get("LLAMACPP_MODEL_NAME", "local-llamacpp")
 
-# FIX (critico): il tool-calling nativo di llama.cpp per lfm2moe ha un bug noto
-# (vedi ggml-org/llama.cpp PR #23826) che produce tool_calls con argomenti JSON
-# troncati/malformati, specialmente per stringhe lunghe (es. old_str di edit_file).
-# Di conseguenza il fallback JSON-in-content va attivato di DEFAULT per questo
-# modello, non lasciato opt-in. Puoi comunque forzarlo a "0" via env se in futuro
-# usi un modello/server senza questo bug.
+# FIX (critico, invariato dal giro precedente): il tool-calling nativo di
+# llama.cpp per lfm2moe ha un bug noto (vedi ggml-org/llama.cpp PR #23826)
+# che produce tool_calls con argomenti JSON troncati/malformati. Il fallback
+# JSON-in-content resta quindi attivo di default per questo modello.
 USE_JSON_FALLBACK = os.environ.get("USE_JSON_FALLBACK", "1") == "1"
 
-# Soglia oltre la quale un tool result viene troncato. Aumentata rispetto
-# all'originale (3000) perche' read_file su file di training reali
-# (es. train.py) veniva tagliato a meta', causando poi edit_file falliti
-# con "string not found" perche' il modello vedeva solo un frammento del file.
+# Soglia oltre la quale un tool result viene troncato (invariata dal giro precedente).
 MAX_RESULT_CHARS = 12000
+
+# FIX NUOVO (critico): cap sulla dimensione di un singolo messaggio "grezzo"
+# del modello (quando NON e' una tool call riconosciuta) prima di
+# accodarlo alla history. Nel run del 27/08 il modello e' degenerato in
+# ripetizione (blocchi "description"/"output" ripetuti decine di volte in
+# un solo turno), facendo crescere un singolo messaggio a dismisura finche'
+# la richiesta successiva al server e' stata rifiutata con HTTP 400 (molto
+# probabilmente context/richiesta troppo grande) - vedi PARTE 3 del report.
+# Un cap qui previene la crescita anche se lo schema-constrained decoding
+# sotto dovesse fallire silenziosamente su qualche build del server.
+MAX_AGENT_CONTENT_CHARS = 4000
+
+# FIX NUOVO (alta priorita'): limite di retry consecutivi sulle chiamate al
+# server llama.cpp. Il blocco originale rimuoveva 2 messaggi e riprovava
+# ALL'INFINITO, senza backoff e senza un tetto massimo. Nel run del 27/08
+# questo ha prodotto ~1.3 milioni di retry consecutivi in ~24 ore filate,
+# martellando il server locale senza fare nient'altro fino alla
+# cancellazione SLURM. Ora ci fermiamo con un errore diagnosticabile dopo
+# un numero massimo di fallimenti consecutivi, con backoff crescente tra
+# un tentativo e l'altro.
+MAX_CONSECUTIVE_HTTP_FAILURES = 8
+HTTP_RETRY_BACKOFF_BASE_SECONDS = 2
 
 tools = [
     {
@@ -105,6 +122,30 @@ tools = [
     },
 ]
 
+# FIX NUOVO (critico): schema JSON usato per vincolare (a livello di
+# generazione token, non solo di istruzione testuale) l'output del modello
+# quando siamo in modalita' fallback. Nel run del 27/08 il modello ha
+# prodotto uno schema JSON diverso quasi ogni turno nonostante il prompt
+# indicasse esplicitamente lo schema atteso — un'istruzione testuale non
+# e' bastata. llama.cpp/llama-server supporta output vincolato a schema
+# tramite response_format={"type": "json_object", "schema": {...}} sul
+# medesimo endpoint OpenAI-compatible (vedi tools/server/README.md del
+# progetto llama.cpp). Questo forza il testo generato a essere JSON valido
+# che rispetta lo schema, invece di sperare che il modello lo faccia da
+# solo e poi provare a interpretarlo dopo il fatto.
+TOOL_CALL_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tool": {
+            "type": "string",
+            "enum": ["read_file", "write_file", "run_command", "run_file", "edit_file"],
+        },
+        "args": {"type": "object"},
+    },
+    "required": ["tool", "args"],
+    "additionalProperties": False,
+}
+
 
 def write_file(path: str, content: str) -> str:
     path = os.path.expanduser(path)
@@ -128,17 +169,6 @@ def read_file(path: str) -> str:
 
 
 def run_command(command: str) -> str:
-    # FIX (alta priorita'): con shell=True, un timeout su subprocess.run
-    # uccide la shell ma NON i suoi processi figli (es. un training Python
-    # che continua a tenere occupata la GPU). Nel log originale questo
-    # spiega probabilmente le sequenze di [RESULT] vuoti dopo un run
-    # lungo: la GPU restava occupata da un processo orfano e i run
-    # successivi non producevano piu' output utile.
-    #
-    # Fix: lanciamo il comando nel proprio process group (os.setsid) cosi'
-    # possiamo uccidere l'intero gruppo (shell + figli) in caso di timeout,
-    # ed emettiamo un messaggio di errore ESPLICITO invece di lasciare il
-    # chiamante a fissare un [RESULT] vuoto senza spiegazione.
     try:
         process = subprocess.Popen(
             command,
@@ -164,14 +194,6 @@ def run_command(command: str) -> str:
 
 
 def run_file(path: str) -> str:
-    # FIX (media priorita'): rimosso **kwargs. program.md vieta esplicitamente
-    # di passare argomenti extra a run_file, ma la firma originale li
-    # accettava e ignorava silenziosamente, cosi' il modello non riceveva
-    # mai un segnale di errore da cui correggersi quando sbagliava la
-    # chiamata (cosa che il prompt stesso prevede possa succedere).
-    # Ora una chiamata con argomenti extra solleva TypeError, catturato dal
-    # blocco try/except generale in run_agent() e restituito come errore
-    # esplicito al modello.
     path = os.path.expanduser(path)
     try:
         result = subprocess.run(
@@ -240,18 +262,13 @@ def parse_json_tool_call(text):
     """Fallback parser: extract a tool call from free-form model output,
     used when native tool_calls are unavailable.
 
-    FIX (critico): il parser originale riconosceva SOLO lo schema
-    {"tool": "...", "args": {...}}. Nel log reale il modello produceva
-    quasi sempre uno schema diverso ma coerente e strutturato:
-    {"analysis": "...", "plan": "...", "commands": [{"command": "..."}]}.
-    Quello schema veniva scartato in silenzio (nessun errore, solo il
-    generico "use your tools"), quindi il modello non aveva mai un segnale
-    per correggersi e ripeteva lo stesso formato per centinaia di migliaia
-    di righe di log.
-
-    Ora riconosciamo entrambi gli schemi. Lo schema "commands" viene
-    tradotto nella prima call di tipo run_command, cosi' il modello ottiene
-    comunque un'azione reale invece di restare bloccato.
+    Riconosce sia lo schema atteso {"tool": ..., "args": {...}} sia lo
+    schema alternativo osservato nei log reali {"commands": [{"command":
+    "..."}]}. Mantenuto come rete di sicurezza anche ora che il payload
+    include response_format/schema (vedi TOOL_CALL_JSON_SCHEMA), perche'
+    lo schema-constrained decoding e' "best effort" lato server e non e'
+    garantito su ogni build di llama.cpp (vedi ggml-org/llama.cpp issue
+    #11847, #11988 su response_format inconsistente tra versioni).
     """
     if not text:
         return None
@@ -267,14 +284,9 @@ def parse_json_tool_call(text):
     if not isinstance(obj, dict):
         return None
 
-    # Schema atteso originale.
     if "tool" in obj:
         return obj.get("tool"), obj.get("args", {})
 
-    # Schema alternativo osservato nei log reali: {"commands": [{"command": "..."}]}.
-    # Lo trattiamo come una sequenza di run_command, eseguendo solo il primo
-    # per turno (coerente col resto del loop, che processa una tool call a
-    # botta) cosi' il modello vede un risultato reale e puo' iterare.
     commands = obj.get("commands")
     if isinstance(commands, list) and commands:
         first = commands[0]
@@ -295,6 +307,17 @@ def call_llamacpp(messages):
     }
     if not USE_JSON_FALLBACK:
         payload["tools"] = tools
+    else:
+        # FIX NUOVO (critico): vincola la generazione allo schema
+        # {"tool": ..., "args": {...}} a livello di server, invece di fare
+        # affidamento solo sull'istruzione testuale nel prompt (che nel run
+        # del 27/08 e' stata ignorata quasi ogni turno). Formato supportato
+        # dal server OpenAI-compatible di llama.cpp: vedi
+        # tools/server/README.md nel repo ggml-org/llama.cpp.
+        payload["response_format"] = {
+            "type": "json_object",
+            "schema": TOOL_CALL_JSON_SCHEMA,
+        }
 
     request = urllib.request.Request(
         LLAMACPP_URL,
@@ -310,28 +333,14 @@ def call_llamacpp(messages):
 
 
 def trim_messages(messages, max_messages):
-    """FIX (alta priorita'): il troncamento originale prendeva le ultime N
-    voci di 'messages' con uno slice cieco, senza considerare i confini
-    logici tra un turno assistant con tool_calls e i relativi messaggi
-    role="tool" che ne riportano i risultati. Se il taglio cadeva in mezzo
-    a uno di questi gruppi, la history inviata all'API risultava
-    strutturalmente invalida (tool_call orfano di risposta), il che puo'
-    causare risposte vuote o comportamento imprevedibile del server -
-    coerente con i [RESULT] vuoti osservati nel log originale.
-
-    Qui tronchiamo per turni logici completi: partendo dal fondo,
-    includiamo un messaggio assistant insieme a TUTTI i messaggi tool che
-    lo seguono immediatamente (la sua risposta), oppure lo saltiamo per
-    intero se non ci sta piu' spazio.
-    """
+    """Tronca per turni logici completi (assistant+tool insieme), non con
+    uno slice cieco. Invariato dal giro precedente."""
     if len(messages) <= max_messages + 1:
         return messages
 
     system_msg = messages[0]
     rest = messages[1:]
 
-    # Raggruppa i messaggi in blocchi logici: un turno "user" o un turno
-    # "assistant" seguito da tutti i "tool" che gli rispondono.
     blocks = []
     i = 0
     while i < len(rest):
@@ -347,7 +356,6 @@ def trim_messages(messages, max_messages):
             blocks.append([msg])
             i += 1
 
-    # Prendi blocchi dalla fine finche' non superiamo il budget di messaggi.
     kept = []
     count = 0
     for block in reversed(blocks):
@@ -359,19 +367,71 @@ def trim_messages(messages, max_messages):
     return [system_msg] + kept
 
 
+def _truncate(result: str, limit: int = MAX_RESULT_CHARS):
+    if result is None:
+        return "", False
+    if len(result) <= limit:
+        return result, False
+    return result[:limit], True
+
+
 def run_agent():
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": "Read program.md and start the experiment setup."},
     ]
+    consecutive_http_failures = 0
 
     while True:
         trimmed = trim_messages(messages, MAX_MESSAGES)
 
         try:
             response = call_llamacpp(trimmed)
+            consecutive_http_failures = 0
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
-            print(f"\n[ERROR] llama.cpp server call failed: {e}")
+            consecutive_http_failures += 1
+
+            # FIX NUOVO (critico): logga il corpo della risposta di errore
+            # quando disponibile (solo HTTPError ce l'ha), non solo lo
+            # status line generico "HTTP Error 400: Bad Request". Questo e'
+            # l'unico modo di sapere DAVVERO perche' il server ha
+            # rifiutato la richiesta (es. context troppo lungo, richiesta
+            # malformata) invece di doverlo indovinare a posteriori come
+            # abbiamo dovuto fare per il run del 27/08.
+            body = ""
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    body = e.read().decode("utf-8", errors="replace")[:2000]
+                except Exception:
+                    body = "<could not read response body>"
+            print(
+                f"\n[ERROR] llama.cpp server call failed "
+                f"(consecutive failure {consecutive_http_failures}/"
+                f"{MAX_CONSECUTIVE_HTTP_FAILURES}): {e}"
+                + (f"\n[ERROR] Response body: {body}" if body else "")
+            )
+
+            # FIX NUOVO (critico): tetto massimo di fallimenti consecutivi.
+            # Il run del 27/08 e' rimasto bloccato ~24 ore a riprovare la
+            # stessa chiamata fallita all'infinito, senza pausa e senza
+            # mai fermarsi, una volta che la history era scesa al minimo
+            # (messages[:-2] non riduce piu' sotto i 3 messaggi). Ora, dopo
+            # troppi fallimenti di fila, ci fermiamo con un errore chiaro
+            # invece di girare a vuoto per il resto del budget SLURM.
+            if consecutive_http_failures >= MAX_CONSECUTIVE_HTTP_FAILURES:
+                print(
+                    f"\n[FATAL] {consecutive_http_failures} chiamate consecutive "
+                    "al server llama.cpp sono fallite. Interrompo il loop invece "
+                    "di continuare a martellare il server all'infinito. "
+                    "Controlla llamacpp-server.log e il corpo dell'errore sopra "
+                    "per la causa (context troppo lungo? server crashato?)."
+                )
+                raise SystemExit(1)
+
+            # Backoff crescente invece di ritentare a raffica.
+            import time
+            time.sleep(HTTP_RETRY_BACKOFF_BASE_SECONDS * consecutive_http_failures)
+
             messages = messages[:-2] if len(messages) > 3 else messages
             continue
 
@@ -381,17 +441,28 @@ def run_agent():
         json_fallback_call = None
         json_fallback_error = None
 
+        # FIX NUOVO (critico): cap sulla dimensione del contenuto grezzo del
+        # modello PRIMA di accodarlo alla history, per qualunque turno che
+        # non sia una tool call riconosciuta. Nel run del 27/08 il modello e'
+        # degenerato in ripetizione (stesso blocco "description"/"output"
+        # ripetuto decine di volte in un solo turno), facendo crescere un
+        # singolo messaggio a dismisura finche' le richieste successive sono
+        # state rifiutate con HTTP 400. Troncare qui e' una difesa aggiuntiva
+        # indipendente dallo schema-constrained decoding sopra.
+        if content and len(content) > MAX_AGENT_CONTENT_CHARS:
+            print(
+                f"\n[WARN] Model output truncated: {len(content)} chars "
+                f"exceeds cap of {MAX_AGENT_CONTENT_CHARS} (possible "
+                "repetition/degeneration)."
+            )
+            content = content[:MAX_AGENT_CONTENT_CHARS] + "\n[...truncated by harness...]"
+
         # Fallback: no native tool_calls but content looks like a JSON tool call
         if not tool_calls and USE_JSON_FALLBACK:
             parsed = parse_json_tool_call(content)
             if parsed:
                 json_fallback_call = parsed
             elif content and content.strip().startswith("{"):
-                # FIX (critico): il testo sembra un tentativo di JSON ma non
-                # ha ne' "tool" ne' "commands" riconoscibili. Prima veniva
-                # ignorato in silenzio; ora lo segnaliamo esplicitamente al
-                # modello cosi' puo' correggere il formato invece di
-                # ripetere lo stesso schema sbagliato all'infinito.
                 json_fallback_error = (
                     "Your last message looked like JSON but did not match the "
                     'expected tool-call schema {"tool": "<name>", "args": {...}}. '
@@ -413,8 +484,6 @@ def run_agent():
             continue
 
         if json_fallback_call:
-            # No real tool_call ids in fallback mode: keep it simple, plain
-            # user-role turns carrying the tool result back to the model.
             name, args = json_fallback_call
             messages.append({"role": "assistant", "content": content or ""})
             print(f"\n[TOOL] {name}({args})")
@@ -441,9 +510,6 @@ def run_agent():
             )
             continue
 
-        # Native OpenAI-style tool calling: the assistant turn must carry the
-        # tool_calls array itself, and each result comes back as its own
-        # role="tool" message tagged with the matching tool_call_id.
         messages.append(
             {"role": "assistant", "content": content or "", "tool_calls": tool_calls}
         )
@@ -456,10 +522,6 @@ def run_agent():
                 try:
                     args = json.loads(args)
                 except json.JSONDecodeError as e:
-                    # FIX (alta priorita'): errore generico sostituito con
-                    # dettaglio del punto di rottura (posizione/motivo), utile
-                    # dato il bug noto lfm2moe che tronca/rompe JSON di
-                    # argomenti lunghi (es. old_str di edit_file su file interi).
                     print(f"\n[ERROR] Invalid JSON args: {args}")
                     messages.append(
                         {
@@ -501,20 +563,6 @@ def run_agent():
                     "content": content_out,
                 }
             )
-
-
-def _truncate(result: str):
-    """FIX (media priorita'): il troncamento a 3000 char era silenzioso.
-    Su read_file(train.py) questo tagliava il file a meta' senza avviso,
-    il modello proponeva poi edit_file con old_str basati su codice che non
-    aveva mai visto per intero, causando "string not found in file".
-    Ora usiamo una soglia piu' alta e segnaliamo sempre quando si tronca.
-    """
-    if result is None:
-        return "", False
-    if len(result) <= MAX_RESULT_CHARS:
-        return result, False
-    return result[:MAX_RESULT_CHARS], True
 
 
 if __name__ == "__main__":

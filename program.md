@@ -15,6 +15,12 @@ Experimentation without pausing to ask anything.
    - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Do not modify.
    - `train.py` — the file you modify. Model architecture, optimizer, training loop.
 4. **Verify data exists**: Check that `~/.cache/test_llamacpp/` contains data shards and a tokenizer. If not, run `uv run prepare.py` yourself and wait for it to finish before continuing — do not ask a human to do it.
+
+**NEVER delete or empty `~/.cache/test_llamacpp/` (data shards or tokenizer).**
+These are expensive to regenerate and step 4 above already tells you to
+check for their existence — if they exist, leave them alone. If you ever
+do delete or corrupt them by mistake, immediately re-run `uv run
+prepare.py` and wait for it to finish before attempting any training run.
 5. **Initialize results.tsv**: Create `results.tsv` with just the header row. The baseline will be recorded after the first run.
 6. **Proceed immediately**: once the checks above pass, go straight into the Experimentation loop below. Do not stop to ask if setup "looks good" — there is nobody to answer, just continue.
 
