@@ -3,6 +3,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -24,27 +25,27 @@ USE_JSON_FALLBACK = os.environ.get("USE_JSON_FALLBACK", "1") == "1"
 # Soglia oltre la quale un tool result viene troncato (invariata dal giro precedente).
 MAX_RESULT_CHARS = 12000
 
-# FIX NUOVO (critico): cap sulla dimensione di un singolo messaggio "grezzo"
-# del modello (quando NON e' una tool call riconosciuta) prima di
-# accodarlo alla history. Nel run del 27/08 il modello e' degenerato in
-# ripetizione (blocchi "description"/"output" ripetuti decine di volte in
-# un solo turno), facendo crescere un singolo messaggio a dismisura finche'
-# la richiesta successiva al server e' stata rifiutata con HTTP 400 (molto
-# probabilmente context/richiesta troppo grande) - vedi PARTE 3 del report.
-# Un cap qui previene la crescita anche se lo schema-constrained decoding
-# sotto dovesse fallire silenziosamente su qualche build del server.
+# Cap sulla dimensione di un singolo messaggio "grezzo" del modello (quando
+# NON e' una tool call riconosciuta) prima di accodarlo alla history.
+# Invariato dal giro precedente.
 MAX_AGENT_CONTENT_CHARS = 4000
 
-# FIX NUOVO (alta priorita'): limite di retry consecutivi sulle chiamate al
-# server llama.cpp. Il blocco originale rimuoveva 2 messaggi e riprovava
-# ALL'INFINITO, senza backoff e senza un tetto massimo. Nel run del 27/08
-# questo ha prodotto ~1.3 milioni di retry consecutivi in ~24 ore filate,
-# martellando il server locale senza fare nient'altro fino alla
-# cancellazione SLURM. Ora ci fermiamo con un errore diagnosticabile dopo
-# un numero massimo di fallimenti consecutivi, con backoff crescente tra
-# un tentativo e l'altro.
+# Limite di retry consecutivi sulle chiamate al server llama.cpp, con
+# backoff crescente. Invariato dal giro precedente.
 MAX_CONSECUTIVE_HTTP_FAILURES = 8
 HTTP_RETRY_BACKOFF_BASE_SECONDS = 2
+
+# FIX NUOVO (raccomandazione #2, workaround per la scrittura di
+# results.tsv): firma testuale dell'errore noto e diffuso di llama.cpp
+# "Failed to parse tool call arguments as JSON: ... control character ...
+# must be escaped" (vedi ggml-org/llama.cpp issue #22072, #22948, e molte
+# altre - non specifico a lfm2moe). Succede quando il modello include un
+# newline/tab LETTERALE dentro una stringa JSON invece di \n/\t escapati.
+# Riconosciamo questa firma per dare al modello un suggerimento correttivo
+# mirato invece del generico "riprova", dato che llama-server stesso non
+# ridà questo feedback al modello (il fallimento avviene lato server prima
+# che qualunque contenuto ci arrivi).
+CONTROL_CHAR_ERROR_MARKERS = ("control character", "must be escaped")
 
 tools = [
     {
@@ -122,17 +123,8 @@ tools = [
     },
 ]
 
-# FIX NUOVO (critico): schema JSON usato per vincolare (a livello di
-# generazione token, non solo di istruzione testuale) l'output del modello
-# quando siamo in modalita' fallback. Nel run del 27/08 il modello ha
-# prodotto uno schema JSON diverso quasi ogni turno nonostante il prompt
-# indicasse esplicitamente lo schema atteso — un'istruzione testuale non
-# e' bastata. llama.cpp/llama-server supporta output vincolato a schema
-# tramite response_format={"type": "json_object", "schema": {...}} sul
-# medesimo endpoint OpenAI-compatible (vedi tools/server/README.md del
-# progetto llama.cpp). Questo forza il testo generato a essere JSON valido
-# che rispetta lo schema, invece di sperare che il modello lo faccia da
-# solo e poi provare a interpretarlo dopo il fatto.
+# Schema JSON usato per vincolare l'output del modello quando siamo in
+# modalita' fallback. Invariato dal giro precedente.
 TOOL_CALL_JSON_SCHEMA = {
     "type": "object",
     "properties": {
@@ -234,7 +226,6 @@ available_tools = {
 }
 
 # USE PROGRAM.MD AS SYSTEM_PROMPT FOR THE AGENT
-# Path relativo alla working dir (uv run gira da /workspace, vedi Dockerfile/entrypoint.sh)
 SYSTEM_PROMPT = open("program.md").read()
 
 if USE_JSON_FALLBACK:
@@ -259,17 +250,7 @@ def strip_thinking(text):
 
 
 def parse_json_tool_call(text):
-    """Fallback parser: extract a tool call from free-form model output,
-    used when native tool_calls are unavailable.
-
-    Riconosce sia lo schema atteso {"tool": ..., "args": {...}} sia lo
-    schema alternativo osservato nei log reali {"commands": [{"command":
-    "..."}]}. Mantenuto come rete di sicurezza anche ora che il payload
-    include response_format/schema (vedi TOOL_CALL_JSON_SCHEMA), perche'
-    lo schema-constrained decoding e' "best effort" lato server e non e'
-    garantito su ogni build di llama.cpp (vedi ggml-org/llama.cpp issue
-    #11847, #11988 su response_format inconsistente tra versioni).
-    """
+    """Fallback parser: invariato dal giro precedente."""
     if not text:
         return None
     cleaned = re.sub(r"^```(?:json)?", "", text.strip(), flags=re.IGNORECASE).strip()
@@ -308,12 +289,6 @@ def call_llamacpp(messages):
     if not USE_JSON_FALLBACK:
         payload["tools"] = tools
     else:
-        # FIX NUOVO (critico): vincola la generazione allo schema
-        # {"tool": ..., "args": {...}} a livello di server, invece di fare
-        # affidamento solo sull'istruzione testuale nel prompt (che nel run
-        # del 27/08 e' stata ignorata quasi ogni turno). Formato supportato
-        # dal server OpenAI-compatible di llama.cpp: vedi
-        # tools/server/README.md nel repo ggml-org/llama.cpp.
         payload["response_format"] = {
             "type": "json_object",
             "schema": TOOL_CALL_JSON_SCHEMA,
@@ -332,9 +307,42 @@ def call_llamacpp(messages):
         return json.loads(response.read().decode("utf-8"))
 
 
+def print_startup_diagnostics():
+    """FIX NUOVO (raccomandazione #1 e #3): stampa a inizio log lo stato
+    reale di USE_JSON_FALLBACK e le info del server llama.cpp (versione/
+    build, quando esposte da /props), cosi' un futuro log permette di
+    confermare a colpo d'occhio, senza ambiguita', quale modalita' era
+    attiva e su quale build del server — invece di doverlo dedurre a
+    posteriori come abbiamo dovuto fare finora.
+    """
+    print(f"[CONFIG] USE_JSON_FALLBACK={USE_JSON_FALLBACK}")
+    print(f"[CONFIG] LLAMACPP_URL={LLAMACPP_URL}")
+    print(f"[CONFIG] MODEL_NAME={MODEL_NAME}")
+
+    props_url = f"http://{LLAMACPP_HOST}:{LLAMACPP_PORT}/props"
+    try:
+        request = urllib.request.Request(
+            props_url,
+            headers={"Authorization": f"Bearer {LLAMACPP_API_KEY}"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        # Stampiamo solo un estratto: /props puo' essere verboso e non
+        # vogliamo sprecare righe di log per campi irrilevanti.
+        interesting_keys = ("build_info", "model_path", "n_ctx", "default_generation_settings")
+        summary = {k: data[k] for k in interesting_keys if k in data}
+        print(f"[CONFIG] llama.cpp /props: {json.dumps(summary, indent=2)[:1500]}")
+    except Exception as e:
+        print(
+            f"[CONFIG] Could not fetch server /props for diagnostics: {e}. "
+            "Controlla manualmente 'llama-server --version' o llamacpp-server.log "
+            "per la build in uso (utile per issue note tipo ggml-org/llama.cpp "
+            "#22072, #22948 sul parsing dei tool call)."
+        )
+
+
 def trim_messages(messages, max_messages):
-    """Tronca per turni logici completi (assistant+tool insieme), non con
-    uno slice cieco. Invariato dal giro precedente."""
+    """Tronca per turni logici completi. Invariato dal giro precedente."""
     if len(messages) <= max_messages + 1:
         return messages
 
@@ -376,6 +384,8 @@ def _truncate(result: str, limit: int = MAX_RESULT_CHARS):
 
 
 def run_agent():
+    print_startup_diagnostics()
+
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": "Read program.md and start the experiment setup."},
@@ -391,13 +401,6 @@ def run_agent():
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
             consecutive_http_failures += 1
 
-            # FIX NUOVO (critico): logga il corpo della risposta di errore
-            # quando disponibile (solo HTTPError ce l'ha), non solo lo
-            # status line generico "HTTP Error 400: Bad Request". Questo e'
-            # l'unico modo di sapere DAVVERO perche' il server ha
-            # rifiutato la richiesta (es. context troppo lungo, richiesta
-            # malformata) invece di doverlo indovinare a posteriori come
-            # abbiamo dovuto fare per il run del 27/08.
             body = ""
             if isinstance(e, urllib.error.HTTPError):
                 try:
@@ -411,13 +414,6 @@ def run_agent():
                 + (f"\n[ERROR] Response body: {body}" if body else "")
             )
 
-            # FIX NUOVO (critico): tetto massimo di fallimenti consecutivi.
-            # Il run del 27/08 e' rimasto bloccato ~24 ore a riprovare la
-            # stessa chiamata fallita all'infinito, senza pausa e senza
-            # mai fermarsi, una volta che la history era scesa al minimo
-            # (messages[:-2] non riduce piu' sotto i 3 messaggi). Ora, dopo
-            # troppi fallimenti di fila, ci fermiamo con un errore chiaro
-            # invece di girare a vuoto per il resto del budget SLURM.
             if consecutive_http_failures >= MAX_CONSECUTIVE_HTTP_FAILURES:
                 print(
                     f"\n[FATAL] {consecutive_http_failures} chiamate consecutive "
@@ -428,11 +424,44 @@ def run_agent():
                 )
                 raise SystemExit(1)
 
-            # Backoff crescente invece di ritentare a raffica.
-            import time
-            time.sleep(HTTP_RETRY_BACKOFF_BASE_SECONDS * consecutive_http_failures)
+            # FIX NUOVO (raccomandazione implicita nel finding sul run del
+            # 28/08): se l'errore e' il bug noto "control character must be
+            # escaped" (newline/tab letterali dentro un argomento JSON),
+            # diamo al modello un suggerimento correttivo MIRATO invece del
+            # generico "rimuovi 2 messaggi e riprova alla cieca". llama-server
+            # non ridà questo feedback al modello di sua iniziativa (vedi
+            # ggml-org/llama.cpp issue #22948) — lo facciamo noi.
+            body_lower = body.lower()
+            is_control_char_error = all(
+                marker in body_lower for marker in CONTROL_CHAR_ERROR_MARKERS
+            )
+            if is_control_char_error:
+                print(
+                    "[HINT] Rilevato l'errore noto 'control character must be "
+                    "escaped' — inietto un suggerimento correttivo invece di "
+                    "troncare la history alla cieca."
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "SYSTEM NOTICE: your last tool call was rejected by "
+                            "the server because a JSON string argument contained "
+                            "a literal line break or control character instead of "
+                            "an escaped one. When an argument spans multiple "
+                            "lines (code for edit_file/write_file, or a "
+                            "multi-line shell command for run_command), you MUST "
+                            "escape line breaks as \\n (backslash + the letter "
+                            "n) and tabs as \\t — never a real line break or tab "
+                            "character. Retry the same action now with "
+                            "correctly escaped arguments."
+                        ),
+                    }
+                )
+            else:
+                messages = messages[:-2] if len(messages) > 3 else messages
 
-            messages = messages[:-2] if len(messages) > 3 else messages
+            time.sleep(HTTP_RETRY_BACKOFF_BASE_SECONDS * consecutive_http_failures)
             continue
 
         message = response["choices"][0]["message"]
@@ -441,14 +470,6 @@ def run_agent():
         json_fallback_call = None
         json_fallback_error = None
 
-        # FIX NUOVO (critico): cap sulla dimensione del contenuto grezzo del
-        # modello PRIMA di accodarlo alla history, per qualunque turno che
-        # non sia una tool call riconosciuta. Nel run del 27/08 il modello e'
-        # degenerato in ripetizione (stesso blocco "description"/"output"
-        # ripetuto decine di volte in un solo turno), facendo crescere un
-        # singolo messaggio a dismisura finche' le richieste successive sono
-        # state rifiutate con HTTP 400. Troncare qui e' una difesa aggiuntiva
-        # indipendente dallo schema-constrained decoding sopra.
         if content and len(content) > MAX_AGENT_CONTENT_CHARS:
             print(
                 f"\n[WARN] Model output truncated: {len(content)} chars "
@@ -457,7 +478,6 @@ def run_agent():
             )
             content = content[:MAX_AGENT_CONTENT_CHARS] + "\n[...truncated by harness...]"
 
-        # Fallback: no native tool_calls but content looks like a JSON tool call
         if not tool_calls and USE_JSON_FALLBACK:
             parsed = parse_json_tool_call(content)
             if parsed:
@@ -530,9 +550,10 @@ def run_agent():
                             "content": (
                                 f"Error: invalid JSON arguments ({e.msg} at "
                                 f"position {e.pos}). This usually happens when "
-                                "old_str/new_str or content is too long. Try a "
-                                "shorter, more targeted old_str, or split the "
-                                "edit into smaller steps."
+                                "old_str/new_str or content is too long, or "
+                                "contains an unescaped line break. Escape line "
+                                "breaks as \\n. Try a shorter, more targeted "
+                                "old_str, or split the edit into smaller steps."
                             ),
                         }
                     )

@@ -92,6 +92,25 @@ instead of logging it.
 
 When an experiment is done, log it to `results.tsv` (tab-separated, NOT comma-separated — commas break in descriptions).
 
+**How to append a row — use `printf`, not a raw embedded tab/newline.**
+Write the new row with a shell command such as:
+
+```
+printf 'a1b2c3d\t0.993200\t44.2\tkeep\tincrease LR to 0.04\n' >> results.tsv
+```
+
+Type `\t` and `\n` as the two literal characters backslash+t and
+backslash+n inside the command string — do NOT insert an actual tab
+character or an actual line break into the command argument. A real
+(literal) tab/newline byte inside a tool-call argument breaks the JSON
+parser on the server side and the whole call gets rejected — `printf`
+itself will correctly turn the two-character `\t`/`\n` sequences into real
+tab/newline bytes in the file, so the file ends up correctly formatted
+either way. This has caused entire runs to never successfully log a single
+result despite completing many real experiments — always use `printf`
+with literal escape sequences for this step, never `edit_file`/`write_file`
+with a raw tab or line break pasted into the row.
+
 The TSV has a header row and 5 columns:
 
 ```
@@ -143,6 +162,7 @@ The idea is that you are a completely autonomous researcher trying things out. I
 - If a tool call keeps failing the same way (e.g. `edit_file` keeps returning "string not found"), stop guessing variations of `old_str` — run `read_file` (or `grep -n` for just the relevant section) to see the file's *actual current* content first, then make exactly one `edit_file` call based on what you just read.
 - If a command's result is empty or unclear two times in a row, don't just re-issue the identical command a third time — investigate instead (check if a process is still running, check `run.log` directly, check `git status`).
 - If you find yourself writing a "plan" that reads almost word-for-word like a plan from a few turns ago, that is itself the signal to stop planning and take a concrete, different diagnostic action.
+- **If you have already read the same value (e.g. the same `val_bpb` from the same `run.log`) more than once and nothing about the situation has changed, do NOT read it again.** Re-reading a value you already have does not move the experiment forward. Either act on the value you already have (record it in results.tsv, decide keep/discard, then move to the next experiment) or, if the previous step you were trying to do actually failed (e.g. writing to results.tsv didn't work), diagnose *that specific failure* instead of re-confirming the number you already know.
 
 **NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
 
@@ -170,6 +190,14 @@ WRONG: run_file(path="x.py", content="...")
 WRONG: write_file(path="train.py", content="<entire file>")  ← never rewrite train.py
 RIGHT: edit_file(path="train.py", old_str="...", new_str="...") for targeted changes
 RIGHT: write_file(path="x.py", content="...") then run_command(command="uv run x.py") for new scripts
+
+**Argument formatting — never put a literal line break or tab character
+inside a tool-call argument.** If an argument needs to span multiple lines
+(e.g. `old_str`/`new_str` for `edit_file`, `content` for `write_file`, or a
+multi-line `command` for `run_command`), always use the two-character
+escape sequences `\n` and `\t` inside the JSON string — never an actual
+line break or tab byte. A literal control character inside a JSON string
+argument is invalid JSON and the server will reject the entire tool call.
 
 ## CRITICAL: Never overwrite train.py completely
 - NEVER use write_file on train.py. NEVER use sed on train.py. Use ONLY edit_file for targeted changes.

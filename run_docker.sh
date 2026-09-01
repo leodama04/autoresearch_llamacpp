@@ -14,5 +14,5 @@ docker run \
     --gpus '"device='"${CUDA_VISIBLE_DEVICES:-0}"'"' \
     -e MODEL_NAME="${MODEL_NAME:-LFM2.5-8B-A1B-Q4_K_M.gguf}" \
     -e LLAMA_API_KEY="${LLAMA_API_KEY:-local-llamacpp-key}" \
-    -e USE_JSON_FALLBACK="${USE_JSON_FALLBACK:-0}" \
+    -e USE_JSON_FALLBACK="${USE_JSON_FALLBACK:-1}" \
     test_llamacpp:latest
