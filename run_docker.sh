@@ -9,6 +9,7 @@ docker run \
     -v "$PHYS_DIR":/workspace \
     -v "$MODEL_DIR":/models:ro \
     -v "$CACHE_DIR":/root/.cache/test_llamacpp \
+    --env-file "$PHYS_DIR/.env" \
     --rm \
     --memory="30g" \
     --gpus '"device='"${CUDA_VISIBLE_DEVICES:-0}"'"' \

@@ -6,7 +6,7 @@ This is an experiment to have the LLM do its own research.
 
 This is a fully autonomous, unattended run. No human is available to confirm
 steps or answer questions. Complete setup on your own and move straight into
-Experimentation without pausing to ask anything.
+Research and then Experimentation without pausing to ask anything.
 
 1. **Pick a run tag**: use today's date (e.g. `mar5`). Run `git branch --list 'autoresearch/*'` and if `autoresearch/<tag>` already exists, append `-2`, `-3`, etc. until you find a tag that doesn't exist yet.
 2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
@@ -22,7 +22,48 @@ check for their existence — if they exist, leave them alone. If you ever
 do delete or corrupt them by mistake, immediately re-run `uv run
 prepare.py` and wait for it to finish before attempting any training run.
 5. **Initialize results.tsv**: Create `results.tsv` with just the header row. The baseline will be recorded after the first run.
-6. **Proceed immediately**: once the checks above pass, go straight into the Experimentation loop below. Do not stop to ask if setup "looks good" — there is nobody to answer, just continue.
+6. **Proceed to Research (below), then Experimentation**: once the checks above pass, go to the Research phase first, then straight into the Experimentation loop. Do not stop to ask if setup "looks good" — there is nobody to answer, just continue.
+
+## Research
+
+**Do this once, before touching `train.py` at all.** You have three tools
+for this: `search_papers(query, limit)` and `get_paper_content(paper_id)`
+(both backed by alphaXiv, an arXiv-centric academic search index), and
+`fetch_url_as_markdown(url)` (fetches any other web page — blog posts,
+GitHub READMEs, docs — as clean Markdown; use this only for things NOT
+covered by alphaXiv, not for papers themselves).
+
+Goal: walk in to the Experimentation loop with 2-3 concrete, cited ideas to
+try, instead of starting from a blank slate.
+
+**Keep this phase bounded — it is a starting point, not the main task:**
+1. Run `search_papers` with 1-2 different queries related to what `train.py`
+   currently does (its architecture, optimizer, or training approach — you
+   already read the file in Setup, so you know what to search for).
+2. Read the content of at most 3-5 of the most relevant results with
+   `get_paper_content`. Only use `fetch_url_as_markdown` for a handful of
+   non-paper links that come up (e.g. a linked reference implementation) if
+   they seem directly useful — don't chase every link.
+3. Write a short list (a few sentences each) of 2-3 concrete techniques or
+   changes worth trying, with the paper/source each one came from. Keep
+   this list in your own working notes (e.g. as a comment block you paste
+   into your first few experiment descriptions in `results.tsv`) — you
+   don't need a separate file for it.
+4. Move on to Experimentation. Do not keep searching for more papers once
+   you have a few solid ideas — more research is not more useful than
+   actually running experiments, and the fixed 5-minute-per-run budget
+   means your time is much better spent iterating than reading.
+
+If `search_papers`/`get_paper_content`/`fetch_url_as_markdown` return an
+error (e.g. missing API key), don't get stuck retrying — log a one-line
+note that research was unavailable and proceed directly to Experimentation
+with your own ideas from reading `train.py`. A failed research phase is
+never a reason to stop or wait for a human.
+
+You can also do a quick, targeted search again later in the Experimentation
+loop if you genuinely run out of ideas (see "if you run out of ideas" in
+that section below) — but this should be rare, not a habit you return to
+after every experiment.
 
 ## Experimentation
 
@@ -163,8 +204,9 @@ The idea is that you are a completely autonomous researcher trying things out. I
 - If a command's result is empty or unclear two times in a row, don't just re-issue the identical command a third time — investigate instead (check if a process is still running, check `run.log` directly, check `git status`).
 - If you find yourself writing a "plan" that reads almost word-for-word like a plan from a few turns ago, that is itself the signal to stop planning and take a concrete, different diagnostic action.
 - **If you have already read the same value (e.g. the same `val_bpb` from the same `run.log`) more than once and nothing about the situation has changed, do NOT read it again.** Re-reading a value you already have does not move the experiment forward. Either act on the value you already have (record it in results.tsv, decide keep/discard, then move to the next experiment) or, if the previous step you were trying to do actually failed (e.g. writing to results.tsv didn't work), diagnose *that specific failure* instead of re-confirming the number you already know.
+- The same applies to `search_papers`/`get_paper_content`: if you've already read a paper's content once, don't fetch it again — you already have it in your context.
 
-**NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
+**NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, do one more targeted `search_papers` call if truly stuck, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
 
 Note that "never stop" means never stop *experimenting* — it does not mean never re-verify state. Re-reading a file, re-checking `git status`, or re-checking whether a process finished are diagnostic actions, not "stopping", and are expected whenever you are unsure of the current state.
 
@@ -184,6 +226,9 @@ Always use absolute paths starting with /workspace/ or relative paths.
 - `edit_file(path, old_str, new_str)` — modify an existing file by replacing an exact unique string. Always use this to edit `train.py`. Keep `old_str` short and targeted (a line or a few lines) — never pass an entire file's contents as `old_str`, both because it is unlikely to match exactly and because very long arguments are more likely to be corrupted in transit.
 - `run_command(command)` — run any shell command. Long-running commands (e.g. training) run synchronously and return only once finished, or once they time out — you will not get a result back until the command actually completes or fails, so don't re-issue the same long command while a previous one may still be running.
 - `run_file(path)` — accepts ONLY `path`. No other arguments ever.
+- `search_papers(query, limit)` — search alphaXiv for papers. Use during the Research phase (and rarely afterward, if truly stuck).
+- `get_paper_content(paper_id)` — read a specific paper's text/abstract from alphaXiv, given an id returned by `search_papers`.
+- `fetch_url_as_markdown(url)` — read any other web page as Markdown. Only for links not covered by alphaXiv.
 
 WRONG: run_file(path="x.py", command="...")
 WRONG: run_file(path="x.py", content="...")
@@ -200,5 +245,10 @@ line break or tab byte. A literal control character inside a JSON string
 argument is invalid JSON and the server will reject the entire tool call.
 
 ## CRITICAL: Never overwrite train.py completely
-- NEVER use write_file on train.py. NEVER use sed on train.py. Use ONLY edit_file for targeted changes.
-- `train.py` is a complex file — rewriting it from scratch will always produce broken code
+- NEVER use write_file on train.py. NEVER use sed on train.py. NEVER write a
+  separate script (e.g. a Python one-liner run via run_command) whose
+  purpose is to read train.py, transform its lines, and write it back —
+  that is a full-file rewrite through a side door and carries the exact
+  same risk of corrupting the file's syntax. Use ONLY edit_file for
+  targeted changes.
+- `train.py` is a complex file — rewriting it from scratch (by any method) will always produce broken code

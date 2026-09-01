@@ -35,17 +35,22 @@ MAX_AGENT_CONTENT_CHARS = 4000
 MAX_CONSECUTIVE_HTTP_FAILURES = 8
 HTTP_RETRY_BACKOFF_BASE_SECONDS = 2
 
-# FIX NUOVO (raccomandazione #2, workaround per la scrittura di
-# results.tsv): firma testuale dell'errore noto e diffuso di llama.cpp
-# "Failed to parse tool call arguments as JSON: ... control character ...
-# must be escaped" (vedi ggml-org/llama.cpp issue #22072, #22948, e molte
-# altre - non specifico a lfm2moe). Succede quando il modello include un
-# newline/tab LETTERALE dentro una stringa JSON invece di \n/\t escapati.
-# Riconosciamo questa firma per dare al modello un suggerimento correttivo
-# mirato invece del generico "riprova", dato che llama-server stesso non
-# ridà questo feedback al modello (il fallimento avviene lato server prima
-# che qualunque contenuto ci arrivi).
+# Firma testuale dell'errore noto "control character ... must be escaped"
+# (vedi ggml-org/llama.cpp issue #22072, #22948). Invariato dal giro precedente.
 CONTROL_CHAR_ERROR_MARKERS = ("control character", "must be escaped")
+
+# --- NUOVO: config ricerca (alphaXiv + Cloudflare Browser Rendering) ---
+# Chiavi lette da .env (caricato via `docker run --env-file .env`, vedi
+# run_docker.sh — main.py stesso non fa parsing di .env, si aspetta che le
+# variabili siano gia' nell'ambiente del container).
+ALPHAXIV_API_KEY = os.environ.get("ALPHAXIV_API_KEY", "")
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "")
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
+CF_MARKDOWN_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/browser-rendering/markdown"
+    if CF_ACCOUNT_ID
+    else None
+)
 
 tools = [
     {
@@ -121,16 +126,85 @@ tools = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_papers",
+            "description": (
+                "Searches scientific papers on alphaXiv (arXiv-centric academic "
+                "search). Returns JSON with title, id, abstract, and URL for "
+                "each result. Use this to find relevant literature BEFORE "
+                "experimenting with train.py."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max results to return (default 5)",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_paper_content",
+            "description": (
+                "Fetches the text/abstract/metadata of a specific paper from "
+                "alphaXiv, given its paper id or arXiv id/URL (as returned by "
+                "search_papers)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paper_id": {"type": "string", "description": "alphaXiv/arXiv paper id or URL"}
+                },
+                "required": ["paper_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url_as_markdown",
+            "description": (
+                "Fetches an arbitrary web page and returns it as clean Markdown "
+                "(via Cloudflare Browser Rendering). Use this for pages NOT "
+                "covered by alphaXiv — blog posts, GitHub READMEs, docs, etc. "
+                "For papers themselves, prefer get_paper_content."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Absolute URL to fetch"}
+                },
+                "required": ["url"],
+            },
+        },
+    },
 ]
 
 # Schema JSON usato per vincolare l'output del modello quando siamo in
-# modalita' fallback. Invariato dal giro precedente.
+# modalita' fallback. Aggiunti i 3 nuovi tool all'enum.
 TOOL_CALL_JSON_SCHEMA = {
     "type": "object",
     "properties": {
         "tool": {
             "type": "string",
-            "enum": ["read_file", "write_file", "run_command", "run_file", "edit_file"],
+            "enum": [
+                "read_file",
+                "write_file",
+                "run_command",
+                "run_file",
+                "edit_file",
+                "search_papers",
+                "get_paper_content",
+                "fetch_url_as_markdown",
+            ],
         },
         "args": {"type": "object"},
     },
@@ -217,12 +291,111 @@ def edit_file(path: str, old_str: str, new_str: str) -> str:
     return "File edited successfully."
 
 
+def search_papers(query: str, limit: int = 5) -> str:
+    """Cerca paper scientifici su alphaXiv (CLI alphaxiv-py, pacchetto pip
+    da aggiungere a pyproject.toml — vedi note di deploy). Ritorna JSON con
+    titolo/id/abstract/url per ogni risultato.
+    """
+    if not ALPHAXIV_API_KEY:
+        return (
+            "Error: ALPHAXIV_API_KEY not set. Add it to .env and make sure "
+            "run_docker.sh passes it with --env-file."
+        )
+    try:
+        result = subprocess.run(
+            ["alphaxiv", "search", "papers", query, "--json", "--limit", str(limit)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            return f"Error: alphaxiv search failed: {result.stderr[:500]}"
+        return result.stdout or "No results."
+    except FileNotFoundError:
+        return (
+            "Error: 'alphaxiv' CLI not found. Is alphaxiv-py installed? "
+            "Run 'uv add alphaxiv-py' locally and rebuild/redeploy."
+        )
+    except subprocess.TimeoutExpired:
+        return "Error: alphaxiv search timed out after 60s."
+    except Exception as e:
+        return f"Error searching alphaXiv: {e}"
+
+
+def get_paper_content(paper_id: str) -> str:
+    """Legge testo/abstract/metadata di un paper alphaXiv dato l'id o l'URL arXiv."""
+    if not ALPHAXIV_API_KEY:
+        return (
+            "Error: ALPHAXIV_API_KEY not set. Add it to .env and make sure "
+            "run_docker.sh passes it with --env-file."
+        )
+    try:
+        result = subprocess.run(
+            ["alphaxiv", "paper", paper_id, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            return f"Error: alphaxiv paper fetch failed: {result.stderr[:500]}"
+        return result.stdout or "No content returned."
+    except FileNotFoundError:
+        return (
+            "Error: 'alphaxiv' CLI not found. Is alphaxiv-py installed? "
+            "Run 'uv add alphaxiv-py' locally and rebuild/redeploy."
+        )
+    except subprocess.TimeoutExpired:
+        return "Error: alphaxiv paper fetch timed out after 60s."
+    except Exception as e:
+        return f"Error fetching paper {paper_id}: {e}"
+
+
+def fetch_url_as_markdown(url: str) -> str:
+    """Scarica una pagina web e la restituisce in Markdown pulito, tramite
+    la Browser Rendering API di Cloudflare. Per pagine NON coperte da
+    alphaXiv (blog, README GitHub, documentazione) — per i paper stessi
+    preferire get_paper_content.
+    """
+    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+        return (
+            "Error: CF_ACCOUNT_ID / CF_API_TOKEN not set. Add them to .env "
+            "and make sure run_docker.sh passes them with --env-file."
+        )
+    try:
+        request = urllib.request.Request(
+            CF_MARKDOWN_URL,
+            data=json.dumps({"url": url}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {CF_API_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not data.get("success"):
+            return f"Error: Cloudflare API returned failure: {data.get('errors')}"
+        return data.get("result", "")
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        return f"Error: HTTP {e.code} fetching {url}. {body}"
+    except Exception as e:
+        return f"Error fetching {url}: {e}"
+
+
 available_tools = {
     "read_file": read_file,
     "write_file": write_file,
     "run_command": run_command,
     "run_file": run_file,
     "edit_file": edit_file,
+    "search_papers": search_papers,
+    "get_paper_content": get_paper_content,
+    "fetch_url_as_markdown": fetch_url_as_markdown,
 }
 
 # USE PROGRAM.MD AS SYSTEM_PROMPT FOR THE AGENT
@@ -234,7 +407,9 @@ if USE_JSON_FALLBACK:
         "reply with ONLY a single JSON object on its own, no other text, in "
         'the form: {"tool": "<tool_name>", "args": {...}}. '
         "Available tools: read_file(path), write_file(path, content), "
-        "run_command(command), run_file(path), edit_file(path, old_str, new_str). "
+        "run_command(command), run_file(path), edit_file(path, old_str, new_str), "
+        "search_papers(query, limit), get_paper_content(paper_id), "
+        "fetch_url_as_markdown(url). "
         "Never wrap the JSON in markdown fences. Do not use any other JSON "
         'schema (no "analysis"/"plan"/"commands" keys) — only {"tool": ..., '
         '"args": {...}} is understood.'
@@ -308,16 +483,14 @@ def call_llamacpp(messages):
 
 
 def print_startup_diagnostics():
-    """FIX NUOVO (raccomandazione #1 e #3): stampa a inizio log lo stato
-    reale di USE_JSON_FALLBACK e le info del server llama.cpp (versione/
-    build, quando esposte da /props), cosi' un futuro log permette di
-    confermare a colpo d'occhio, senza ambiguita', quale modalita' era
-    attiva e su quale build del server — invece di doverlo dedurre a
-    posteriori come abbiamo dovuto fare finora.
-    """
+    """Invariato dal giro precedente, con l'aggiunta dello stato delle
+    chiavi di ricerca (senza mai stampare i valori delle chiavi stesse)."""
     print(f"[CONFIG] USE_JSON_FALLBACK={USE_JSON_FALLBACK}")
     print(f"[CONFIG] LLAMACPP_URL={LLAMACPP_URL}")
     print(f"[CONFIG] MODEL_NAME={MODEL_NAME}")
+    print(f"[CONFIG] ALPHAXIV_API_KEY set: {bool(ALPHAXIV_API_KEY)}")
+    print(f"[CONFIG] CF_ACCOUNT_ID set: {bool(CF_ACCOUNT_ID)}")
+    print(f"[CONFIG] CF_API_TOKEN set: {bool(CF_API_TOKEN)}")
 
     props_url = f"http://{LLAMACPP_HOST}:{LLAMACPP_PORT}/props"
     try:
@@ -327,8 +500,6 @@ def print_startup_diagnostics():
         )
         with urllib.request.urlopen(request, timeout=10) as response:
             data = json.loads(response.read().decode("utf-8"))
-        # Stampiamo solo un estratto: /props puo' essere verboso e non
-        # vogliamo sprecare righe di log per campi irrilevanti.
         interesting_keys = ("build_info", "model_path", "n_ctx", "default_generation_settings")
         summary = {k: data[k] for k in interesting_keys if k in data}
         print(f"[CONFIG] llama.cpp /props: {json.dumps(summary, indent=2)[:1500]}")
@@ -424,13 +595,6 @@ def run_agent():
                 )
                 raise SystemExit(1)
 
-            # FIX NUOVO (raccomandazione implicita nel finding sul run del
-            # 28/08): se l'errore e' il bug noto "control character must be
-            # escaped" (newline/tab letterali dentro un argomento JSON),
-            # diamo al modello un suggerimento correttivo MIRATO invece del
-            # generico "rimuovi 2 messaggi e riprova alla cieca". llama-server
-            # non ridà questo feedback al modello di sua iniziativa (vedi
-            # ggml-org/llama.cpp issue #22948) — lo facciamo noi.
             body_lower = body.lower()
             is_control_char_error = all(
                 marker in body_lower for marker in CONTROL_CHAR_ERROR_MARKERS

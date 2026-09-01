@@ -11,6 +11,7 @@ dependencies = [
     "tiktoken",
     "kernels",
     "numpy>=1.24",
+    "alphaxiv-py",
 ]
 [[tool.uv.index]]
 name = "pytorch-cu124"
