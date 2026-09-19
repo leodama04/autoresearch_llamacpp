@@ -39,7 +39,7 @@ HTTP_RETRY_BACKOFF_BASE_SECONDS = 2
 # (vedi ggml-org/llama.cpp issue #22072, #22948). Invariato dal giro precedente.
 CONTROL_CHAR_ERROR_MARKERS = ("control character", "must be escaped")
 
-# --- NUOVO: config ricerca (alphaXiv + Cloudflare Browser Rendering) ---
+# --- Config ricerca (alphaXiv + Cloudflare Browser Rendering) ---
 # Chiavi lette da .env (caricato via `docker run --env-file .env`, vedi
 # run_docker.sh — main.py stesso non fa parsing di .env, si aspetta che le
 # variabili siano gia' nell'ambiente del container).
@@ -51,6 +51,49 @@ CF_MARKDOWN_URL = (
     if CF_ACCOUNT_ID
     else None
 )
+
+# FIX NUOVO (dopo il run del 17/09, job 15655636): write_file e' stato
+# chiamato 124 volte su results.tsv, sovrascrivendolo ogni volta e
+# cancellando i risultati reali gia' accumulati (in violazione della
+# regola "write_file crea solo file NUOVI, mai su file esistenti" - la
+# violazione testuale non bastava, serve un blocco a livello di codice).
+# Estendiamo la stessa protezione a train.py: e' gia' vietato
+# testualmente, ma nello stesso run sono comunque passate 2 write_file
+# dirette su train.py, oltre a ~68 riscritture integrali tramite script
+# Python incorporato in run_command (una scappatoia distinta, non
+# bloccabile qui a livello di funzione - vedi program.md).
+RESULTS_TSV_NAME = "results.tsv"
+RESULTS_TSV_HEADER = "commit\tval_bpb\tmemory_gb\tstatus\tdescription"
+PROTECTED_EXISTING_FILES = {RESULTS_TSV_NAME, "train.py"}
+
+
+def _validate_results_tsv_content(content: str):
+    """Ritorna None se il contenuto rispetta la struttura attesa di
+    results.tsv (header esatto + righe a 5 colonne tab-separate), altrimenti
+    una stringa di errore da restituire al modello. Usata solo alla PRIMA
+    creazione del file (write_file su un results.tsv non ancora esistente):
+    una volta creato, ogni scrittura successiva passa comunque dal blocco
+    sopra, quindi qui basta assicurarsi che parta bene."""
+    lines = content.splitlines()
+    if not lines or lines[0].rstrip("\n") != RESULTS_TSV_HEADER:
+        return (
+            f"Error: results.tsv must start with exactly this header line: "
+            f"{RESULTS_TSV_HEADER!r}. Got: {lines[0] if lines else '(empty)'!r}. "
+            "Refusing to create it with a different structure."
+        )
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) != 5:
+            return (
+                f"Error: results.tsv line {line!r} has {len(parts)} "
+                "tab-separated field(s), expected exactly 5 (commit, "
+                "val_bpb, memory_gb, status, description). Refusing to "
+                "write malformed data."
+            )
+    return None
+
 
 tools = [
     {
@@ -71,7 +114,12 @@ tools = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Writes or overwrites a file with new content",
+            "description": (
+                "Writes a NEW file. Refuses to run if the file already "
+                "exists AND is a protected file (results.tsv, train.py) — "
+                "use edit_file for targeted changes to those, or printf via "
+                "run_command to append rows to results.tsv."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -132,8 +180,8 @@ tools = [
             "name": "search_papers",
             "description": (
                 "Searches scientific papers on alphaXiv (arXiv-centric academic "
-                "search). Returns JSON with title, id, abstract, and URL for "
-                "each result. Use this to find relevant literature BEFORE "
+                "search). Returns JSON with title, id, and link for each "
+                "result. Use this to find relevant literature BEFORE "
                 "experimenting with train.py."
             ),
             "parameters": {
@@ -154,14 +202,17 @@ tools = [
         "function": {
             "name": "get_paper_content",
             "description": (
-                "Fetches the text/abstract/metadata of a specific paper from "
-                "alphaXiv, given its paper id or arXiv id/URL (as returned by "
-                "search_papers)."
+                "Fetches the full text of a specific paper from alphaXiv, "
+                "given its paper id (e.g. '1706.03762', as returned by "
+                "search_papers). Falls back to the abstract if the full "
+                "text is unavailable. This is the ONLY reliable way to read "
+                "an arXiv paper's content — do not use fetch_url_as_markdown "
+                "for arxiv.org URLs, it does not work."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "paper_id": {"type": "string", "description": "alphaXiv/arXiv paper id or URL"}
+                    "paper_id": {"type": "string", "description": "alphaXiv/arXiv paper id, e.g. '1706.03762'"}
                 },
                 "required": ["paper_id"],
             },
@@ -175,12 +226,15 @@ tools = [
                 "Fetches an arbitrary web page and returns it as clean Markdown "
                 "(via Cloudflare Browser Rendering). Use this for pages NOT "
                 "covered by alphaXiv — blog posts, GitHub READMEs, docs, etc. "
-                "For papers themselves, prefer get_paper_content."
+                "NEVER use this for arxiv.org URLs (abstract pages or PDFs) — "
+                "it cannot extract content from them and always returns "
+                "empty/useless output; use get_paper_content instead for any "
+                "arXiv paper."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "Absolute URL to fetch"}
+                    "url": {"type": "string", "description": "Absolute URL to fetch (not an arxiv.org URL)"}
                 },
                 "required": ["url"],
             },
@@ -214,13 +268,41 @@ TOOL_CALL_JSON_SCHEMA = {
 
 
 def write_file(path: str, content: str) -> str:
-    path = os.path.expanduser(path)
+    path_expanded = os.path.expanduser(path)
+    basename = os.path.basename(path_expanded)
+
+    # FIX NUOVO: blocco a livello di codice, non solo di prompt. Vedi
+    # commento su PROTECTED_EXISTING_FILES sopra per il contesto (run del
+    # 17/09: 124 sovrascritture di results.tsv, 2 di train.py).
+    if basename in PROTECTED_EXISTING_FILES and os.path.exists(path_expanded):
+        if basename == RESULTS_TSV_NAME:
+            return (
+                "Error: results.tsv already exists. write_file() will NEVER "
+                "overwrite it — doing so would destroy every result recorded "
+                "so far. To add a new result, use run_command with printf "
+                "to APPEND a row, e.g.: printf "
+                "'a1b2c3d\\t0.993200\\t44.2\\tkeep\\tyour description\\n' "
+                ">> results.tsv"
+            )
+        return (
+            f"Error: write_file() is never allowed on '{basename}' once it "
+            "exists, not even to 'fix' or 'recreate' it — this includes "
+            "rewriting it via a Python script run through run_command, which "
+            "carries the exact same risk. Use edit_file() for targeted "
+            "changes instead."
+        )
+
+    if basename == RESULTS_TSV_NAME:
+        validation_error = _validate_results_tsv_content(content)
+        if validation_error:
+            return validation_error
+
     try:
-        with open(path, "w") as f:
+        with open(path_expanded, "w") as f:
             f.write(content)
-        return f"File {path} written successfully."
+        return f"File {path_expanded} written successfully."
     except FileNotFoundError:
-        return f"Error: directory does not exist for path '{path}'."
+        return f"Error: directory does not exist for path '{path_expanded}'."
 
 
 def read_file(path: str) -> str:
@@ -292,9 +374,8 @@ def edit_file(path: str, old_str: str, new_str: str) -> str:
 
 
 def search_papers(query: str, limit: int = 5) -> str:
-    """Cerca paper scientifici su alphaXiv (CLI alphaxiv-py, pacchetto pip
-    da aggiungere a pyproject.toml — vedi note di deploy). Ritorna JSON con
-    titolo/id/abstract/url per ogni risultato.
+    """Cerca paper scientifici su alphaXiv (CLI alphaxiv-py). Ritorna JSON
+    con titolo/id/link per ogni risultato.
     """
     if not ALPHAXIV_API_KEY:
         return (
@@ -302,15 +383,36 @@ def search_papers(query: str, limit: int = 5) -> str:
             "run_docker.sh passes it with --env-file."
         )
     try:
+        # Confermato funzionante (99,8% successo nel run del 17/09): solo
+        # --json, nessun --limit (non e' un flag valido per questo
+        # sottocomando — vedi diagnostica CLI del 15/09).
         result = subprocess.run(
-            ["alphaxiv", "search", "papers", query, "--json", "--limit", str(limit)],
+            ["alphaxiv", "search", "papers", query, "--json"],
             capture_output=True,
             text=True,
             timeout=60,
         )
         if result.returncode != 0:
             return f"Error: alphaxiv search failed: {result.stderr[:500]}"
-        return result.stdout or "No results."
+
+        output = result.stdout or ""
+        if not output.strip():
+            return "No results."
+
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            return output
+
+        if isinstance(data, list):
+            data = data[:limit]
+        elif isinstance(data, dict):
+            for key in ("results", "papers", "data", "items"):
+                if isinstance(data.get(key), list):
+                    data[key] = data[key][:limit]
+                    break
+
+        return json.dumps(data)
     except FileNotFoundError:
         return (
             "Error: 'alphaxiv' CLI not found. Is alphaxiv-py installed? "
@@ -323,39 +425,77 @@ def search_papers(query: str, limit: int = 5) -> str:
 
 
 def get_paper_content(paper_id: str) -> str:
-    """Legge testo/abstract/metadata di un paper alphaXiv dato l'id o l'URL arXiv."""
+    """Legge il testo di un paper alphaXiv dato l'id (es. '1706.03762').
+
+    FIX (17/09): sintassi corretta confermata via `alphaxiv paper --help`
+    (diagnostica CLI del pre-flight check). Non e' 'alphaxiv paper <id>
+    --json' (quella sintassi ha fallito 7/7 e poi 438/438 volte con "No
+    such command"): i sottocomandi reali sono 'alphaxiv paper text <id>'
+    (testo integrale estratto dal PDF) e 'alphaxiv paper abstract <id>'
+    (solo l'abstract). Proviamo prima 'text' (piu' completo), e se non
+    produce output usiamo 'abstract' come fallback — l'estrazione del testo
+    da PDF puo' fallire per singoli paper anche quando l'abstract e'
+    comunque disponibile. Nessuno dei due sottocomandi ha un flag --json
+    confermato negli --help visti finora, quindi ritorniamo l'output
+    testuale cosi' com'e' (va bene: il chiamante vuole solo leggere testo,
+    non parsare struttura).
+    """
     if not ALPHAXIV_API_KEY:
         return (
             "Error: ALPHAXIV_API_KEY not set. Add it to .env and make sure "
             "run_docker.sh passes it with --env-file."
         )
-    try:
-        result = subprocess.run(
-            ["alphaxiv", "paper", paper_id, "--json"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if result.returncode != 0:
-            return f"Error: alphaxiv paper fetch failed: {result.stderr[:500]}"
-        return result.stdout or "No content returned."
-    except FileNotFoundError:
-        return (
-            "Error: 'alphaxiv' CLI not found. Is alphaxiv-py installed? "
-            "Run 'uv add alphaxiv-py' locally and rebuild/redeploy."
-        )
-    except subprocess.TimeoutExpired:
-        return "Error: alphaxiv paper fetch timed out after 60s."
-    except Exception as e:
-        return f"Error fetching paper {paper_id}: {e}"
+
+    last_error = None
+    for subcommand in ("text", "abstract"):
+        try:
+            result = subprocess.run(
+                ["alphaxiv", "paper", subcommand, paper_id],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout
+            last_error = result.stderr[:500] or f"empty output from '{subcommand}'"
+        except FileNotFoundError:
+            return (
+                "Error: 'alphaxiv' CLI not found. Is alphaxiv-py installed? "
+                "Run 'uv add alphaxiv-py' locally and rebuild/redeploy."
+            )
+        except subprocess.TimeoutExpired:
+            last_error = f"'{subcommand}' timed out after 60s"
+        except Exception as e:
+            last_error = str(e)
+
+    return (
+        f"Error: alphaxiv paper fetch failed for id '{paper_id}' (tried "
+        f"'text' then 'abstract'): {last_error}"
+    )
 
 
 def fetch_url_as_markdown(url: str) -> str:
     """Scarica una pagina web e la restituisce in Markdown pulito, tramite
     la Browser Rendering API di Cloudflare. Per pagine NON coperte da
-    alphaXiv (blog, README GitHub, documentazione) — per i paper stessi
-    preferire get_paper_content.
+    alphaXiv (blog, README GitHub, documentazione).
+
+    FIX (17/09): bloccato esplicitamente per arxiv.org. Nel run del 17/09,
+    tutte le 112 chiamate su questo dominio (pagine /abs/ e PDF diretti)
+    hanno restituito contenuto vuoto o solo '---' — Cloudflare non riesce
+    a estrarre testo leggibile ne' dalle pagine /abs/ (probabilmente troppo
+    dinamiche) ne' dai PDF (nessun DOM testuale da convertire). Blocchiamo
+    qui a livello di codice, con un messaggio che reindirizza a
+    get_paper_content, invece di continuare a sprecare chiamate su un
+    dominio per cui questo tool non funziona mai.
     """
+    if "arxiv.org" in url.lower():
+        return (
+            "Error: fetch_url_as_markdown does not work for arxiv.org URLs "
+            "(Cloudflare cannot extract readable content from arXiv's "
+            "abstract pages or PDFs — this always returns empty output). "
+            "Use get_paper_content(paper_id) instead, with just the paper "
+            "id (e.g. '1706.03762' extracted from the URL)."
+        )
     if not CF_ACCOUNT_ID or not CF_API_TOKEN:
         return (
             "Error: CF_ACCOUNT_ID / CF_API_TOKEN not set. Add them to .env "

@@ -30,8 +30,18 @@ prepare.py` and wait for it to finish before attempting any training run.
 for this: `search_papers(query, limit)` and `get_paper_content(paper_id)`
 (both backed by alphaXiv, an arXiv-centric academic search index), and
 `fetch_url_as_markdown(url)` (fetches any other web page — blog posts,
-GitHub READMEs, docs — as clean Markdown; use this only for things NOT
-covered by alphaXiv, not for papers themselves).
+GitHub READMEs, docs — as clean Markdown).
+
+**`get_paper_content(paper_id)` is the ONLY way to read an arXiv paper's
+content.** It returns the paper's full text (falling back to the abstract
+if full text isn't available) — pass just the paper id (e.g.
+`1706.03762`), not a URL.
+
+**`fetch_url_as_markdown` NEVER works on arxiv.org URLs** — abstract pages
+and PDFs on that domain always return empty content, there is no point
+trying. It will refuse arxiv.org URLs outright and tell you to use
+`get_paper_content` instead. Use `fetch_url_as_markdown` only for pages
+outside arXiv (a linked blog post, a GitHub README, documentation, etc.).
 
 Goal: walk in to the Experimentation loop with 2-3 concrete, cited ideas to
 try, instead of starting from a blank slate.
@@ -42,13 +52,14 @@ try, instead of starting from a blank slate.
    already read the file in Setup, so you know what to search for).
 2. Read the content of at most 3-5 of the most relevant results with
    `get_paper_content`. Only use `fetch_url_as_markdown` for a handful of
-   non-paper links that come up (e.g. a linked reference implementation) if
+   non-arXiv links that come up (e.g. a linked reference implementation) if
    they seem directly useful — don't chase every link.
 3. Write a short list (a few sentences each) of 2-3 concrete techniques or
    changes worth trying, with the paper/source each one came from. Keep
-   this list in your own working notes (e.g. as a comment block you paste
-   into your first few experiment descriptions in `results.tsv`) — you
-   don't need a separate file for it.
+   this list in your own working notes (e.g. as a comment in `train.py`, or
+   just in your own reasoning) — it does NOT belong in `results.tsv`, whose
+   strict 5-column format is described below and does not have room for
+   free-form notes.
 4. Move on to Experimentation. Do not keep searching for more papers once
    you have a few solid ideas — more research is not more useful than
    actually running experiments, and the fixed 5-minute-per-run budget
@@ -129,9 +140,18 @@ equivalent) output produced by *this* run. If you have not seen a real
 NOT done — do not invent, estimate, or copy a number from this document's
 examples. If you're unsure whether a number you're about to log is real or
 something you inferred, treat it as not real and go re-check `run.log`
-instead of logging it.
+instead of logging it. This includes the example values shown in this
+document (`0.997900`, `44.0`, etc.) — those are a FORMAT illustration only,
+never copy them into results.tsv as if they were a real measurement.
 
-When an experiment is done, log it to `results.tsv` (tab-separated, NOT comma-separated — commas break in descriptions).
+**HARD RULE — `write_file` on `results.tsv` is blocked once the file
+exists, at the tool level, not just by instruction.** Calling `write_file`
+on an existing `results.tsv` will return an error and change nothing — the
+tool itself refuses, on purpose, because overwriting this file destroys
+every result recorded so far. This is not a suggestion you can work around;
+there is no way to make `write_file` overwrite it. The header row you
+create in Setup step 5 is created with `write_file` because the file does
+not exist yet at that point — after that, always append, never write.
 
 **How to append a row — use `printf`, not a raw embedded tab/newline.**
 Write the new row with a shell command such as:
@@ -152,7 +172,9 @@ result despite completing many real experiments — always use `printf`
 with literal escape sequences for this step, never `edit_file`/`write_file`
 with a raw tab or line break pasted into the row.
 
-The TSV has a header row and 5 columns:
+The TSV has a header row and **exactly 5 tab-separated columns on every
+row, no more and no fewer** — this is enforced by the tool, not just
+described here: a row with any other number of fields will be rejected.
 
 ```
 commit	val_bpb	memory_gb	status	description
@@ -163,6 +185,10 @@ commit	val_bpb	memory_gb	status	description
 3. peak memory in GB, round to .1f (e.g. 12.3 — divide peak_vram_mb by 1024) — use 0.0 for crashes
 4. status: `keep`, `discard`, or `crash`
 5. short text description of what this experiment tried
+
+Do not put research notes, code snippets, or multi-part descriptions
+spanning extra columns into this file — if you have notes to keep, put
+them in your own reasoning or a comment in `train.py`, not in `results.tsv`.
 
 Example:
 
@@ -222,17 +248,22 @@ Always use absolute paths starting with /workspace/ or relative paths.
 ## Tool usage rules
 
 - `read_file(path)` — read the contents of a file.
-- `write_file(path, content)` — create a **new** file. Never use on existing files.
+- `write_file(path, content)` — create a **new** file only. Blocked at the
+  tool level for `results.tsv` and `train.py` once they exist — calling it
+  on either returns an error and changes nothing. Use `edit_file` for
+  changes to existing files, and `printf ... >> results.tsv` (via
+  `run_command`) to append results.
 - `edit_file(path, old_str, new_str)` — modify an existing file by replacing an exact unique string. Always use this to edit `train.py`. Keep `old_str` short and targeted (a line or a few lines) — never pass an entire file's contents as `old_str`, both because it is unlikely to match exactly and because very long arguments are more likely to be corrupted in transit.
 - `run_command(command)` — run any shell command. Long-running commands (e.g. training) run synchronously and return only once finished, or once they time out — you will not get a result back until the command actually completes or fails, so don't re-issue the same long command while a previous one may still be running.
 - `run_file(path)` — accepts ONLY `path`. No other arguments ever.
 - `search_papers(query, limit)` — search alphaXiv for papers. Use during the Research phase (and rarely afterward, if truly stuck).
-- `get_paper_content(paper_id)` — read a specific paper's text/abstract from alphaXiv, given an id returned by `search_papers`.
-- `fetch_url_as_markdown(url)` — read any other web page as Markdown. Only for links not covered by alphaXiv.
+- `get_paper_content(paper_id)` — read a specific paper's full text (or abstract as fallback) from alphaXiv, given an id returned by `search_papers`. The only reliable way to read an arXiv paper.
+- `fetch_url_as_markdown(url)` — read any other web page as Markdown. Never works on arxiv.org (blocked at the tool level) — use `get_paper_content` for any arXiv paper instead.
 
 WRONG: run_file(path="x.py", command="...")
 WRONG: run_file(path="x.py", content="...")
 WRONG: write_file(path="train.py", content="<entire file>")  ← never rewrite train.py
+WRONG: write_file(path="results.tsv", content="<entire file>")  ← never rewrite results.tsv, append only
 RIGHT: edit_file(path="train.py", old_str="...", new_str="...") for targeted changes
 RIGHT: write_file(path="x.py", content="...") then run_command(command="uv run x.py") for new scripts
 
@@ -244,11 +275,21 @@ escape sequences `\n` and `\t` inside the JSON string — never an actual
 line break or tab byte. A literal control character inside a JSON string
 argument is invalid JSON and the server will reject the entire tool call.
 
-## CRITICAL: Never overwrite train.py completely
-- NEVER use write_file on train.py. NEVER use sed on train.py. NEVER write a
-  separate script (e.g. a Python one-liner run via run_command) whose
-  purpose is to read train.py, transform its lines, and write it back —
-  that is a full-file rewrite through a side door and carries the exact
-  same risk of corrupting the file's syntax. Use ONLY edit_file for
-  targeted changes.
-- `train.py` is a complex file — rewriting it from scratch (by any method) will always produce broken code
+## CRITICAL: Never overwrite train.py or results.tsv completely
+- NEVER use write_file on train.py or results.tsv once they exist. NEVER
+  use sed on either. NEVER write a separate script (e.g. a Python one-liner
+  run via run_command) whose purpose is to read one of these files,
+  transform its content, and write it back — that is a full-file rewrite
+  through a side door and carries the exact same risk as calling
+  write_file directly: for train.py, a syntax error that breaks every
+  subsequent run; for results.tsv, silently destroying every result
+  recorded so far. Use ONLY edit_file for targeted changes to train.py,
+  and ONLY printf-based append (see "Logging results" above) for
+  results.tsv.
+- `write_file` itself refuses to run on either file once it exists (see
+  "Tool usage rules" above) — but a Python script executed via
+  `run_command` bypasses that check, since it writes the file directly
+  from within the script rather than calling the `write_file` tool. Do not
+  use this as a workaround for the restriction — it is exactly the
+  behavior the restriction is meant to prevent, not a loophole around it.
+- `train.py` is a complex file — rewriting it from scratch (by any method) will always produce broken code.
